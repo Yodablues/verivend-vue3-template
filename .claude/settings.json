@@ -1,0 +1,110 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "FILE_PATH=$(cat | jq -r '.tool_input.file_path // empty'); if [[ -n \"$FILE_PATH\" && \"$FILE_PATH\" =~ (package-lock\\.json|pnpm-lock\\.yaml|yarn\\.lock)$ ]]; then echo 'BLOCKED: Lock files should not be edited directly. Use npm install instead.' >&2; exit 2; fi",
+            "timeout": 5000
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "FILE_PATH=$(cat | jq -r '.tool_input.file_path // empty'); if [[ -n \"$FILE_PATH\" && \"$FILE_PATH\" =~ /(dist|node_modules|\\.nuxt|coverage)/ ]]; then echo 'BLOCKED: Build output directories should not be edited. These are auto-generated.' >&2; exit 2; fi",
+            "timeout": 5000
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "FILE_PATH=$(cat | jq -r '.tool_input.file_path // empty'); if [[ -n \"$FILE_PATH\" && \"$FILE_PATH\" =~ \\.stories\\.(ts|tsx)$ ]]; then printf '{\"additionalContext\":\"MANDATORY DELEGATION: Storybook stories (.stories.ts) MUST be written by the test-builder agent. If you are the main agent, STOP and delegate to Task tool with subagent_type=test-builder. Do NOT write stories directly.\"}'; fi",
+            "timeout": 5000
+          }
+        ]
+      },
+      {
+        "matcher": "Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "FILE_PATH=$(cat | jq -r '.tool_input.file_path // empty'); if [[ -n \"$FILE_PATH\" && \"$FILE_PATH\" =~ src/components/.*\\.vue$ ]]; then printf '{\"additionalContext\":\"DELEGATION REMINDER: New Vue components should be created by the component-builder agent. If you are the main agent, STOP and delegate via Task tool with subagent_type=component-builder.\"}'; fi",
+            "timeout": 5000
+          }
+        ]
+      },
+      {
+        "matcher": "Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "FILE_PATH=$(cat | jq -r '.tool_input.file_path // empty'); if [[ -n \"$FILE_PATH\" && \"$FILE_PATH\" =~ src/stores/.*\\.ts$ ]]; then printf '{\"additionalContext\":\"DELEGATION REMINDER: Pinia stores (src/stores/*.ts) should be created by the component-builder agent. If you are the main agent, STOP and delegate via Task tool with subagent_type=component-builder.\"}'; fi",
+            "timeout": 5000
+          }
+        ]
+      },
+      {
+        "matcher": "Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "INPUT=$(cat); AGENT_TYPE=$(echo \"$INPUT\" | jq -r '.tool_input.subagent_type // empty'); if [[ -n \"$AGENT_TYPE\" ]]; then mkdir -p .claude && echo \"$(date '+%Y-%m-%d %H:%M:%S') | AGENT_START | $AGENT_TYPE\" >> .claude/agent-usage.log; fi",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "INPUT=$(cat); FILE_PATH=$(echo \"$INPUT\" | jq -r '.tool_input.file_path // empty'); TOOL=$(echo \"$INPUT\" | jq -r '.tool_name // empty'); if [[ -n \"$FILE_PATH\" ]]; then CATEGORY='other'; [[ \"$FILE_PATH\" =~ src/components/.*\\.vue$ ]] && CATEGORY='component'; [[ \"$FILE_PATH\" =~ src/stores/.*\\.ts$ ]] && CATEGORY='store'; [[ \"$FILE_PATH\" =~ \\.stories\\.(ts|tsx)$ ]] && CATEGORY='story'; [[ \"$FILE_PATH\" =~ \\.(spec|test)\\.(ts|tsx)$ ]] && CATEGORY='test'; mkdir -p .claude && echo \"$(date '+%Y-%m-%d %H:%M:%S') | $TOOL | $CATEGORY | $FILE_PATH\" >> .claude/agent-usage.log; fi",
+            "timeout": 5000
+          }
+        ]
+      },
+      {
+        "matcher": "Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "INPUT=$(cat); AGENT_TYPE=$(echo \"$INPUT\" | jq -r '.tool_input.subagent_type // empty'); if [[ -n \"$AGENT_TYPE\" ]]; then mkdir -p .claude && echo \"$(date '+%Y-%m-%d %H:%M:%S') | AGENT_STOP | $AGENT_TYPE\" >> .claude/agent-usage.log; fi",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "permission_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "osascript -e 'display notification \"Claude Code needs permission\" with title \"Claude Code\" sound name \"Ping\"' 2>/dev/null || true",
+            "timeout": 5000
+          }
+        ]
+      },
+      {
+        "matcher": "idle_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "afplay /System/Library/Sounds/Ping.aiff 2>/dev/null || true",
+            "timeout": 5000
+          }
+        ]
+      }
+    ]
+  }
+}

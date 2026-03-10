@@ -1,0 +1,397 @@
+version: 2.1
+orbs:
+  aws-cli: circleci/aws-cli@4.1.3
+  slack: circleci/slack@4.13.1
+
+executors:
+  ui-testing:
+    machine:
+      image: ubuntu-2404:2025.04.1
+    resource_class: xlarge
+
+  node:
+    docker:
+      - image: cimg/node:24.1
+    resource_class: xlarge
+
+# -------------------------
+# Reusable commands
+# -------------------------
+commands:
+  npm-restore-cache:
+    steps:
+      - restore_cache:
+          keys:
+            - npm-deps-{{ checksum "package-lock.json" }}
+      - slack/notify:
+          branch_pattern: main
+          event: fail
+          template: basic_fail_1
+          channel: __SLACK_CHANNEL__
+
+  npm-save-cache:
+    steps:
+      - save_cache:
+          name: Save NPM cache
+          paths:
+            - ~/.npm
+          key: npm-deps-{{ checksum "package-lock.json" }}
+      - slack/notify:
+          branch_pattern: main
+          event: fail
+          template: basic_fail_1
+          channel: __SLACK_CHANNEL__
+
+  setup-node:
+    description: "Install Node.js from .nvmrc (cached)"
+    steps:
+      - restore_cache:
+          keys:
+            - nvm-{{ checksum ".nvmrc" }}
+      - run:
+          name: Install Node.js from .nvmrc
+          command: |
+            set -euo pipefail
+            nvm install
+            nvm use
+            echo 'nvm use' >> "$BASH_ENV"
+            EXPECTED=$(cat .nvmrc | tr -d '[:space:]' | sed 's/^v//')
+            ACTUAL=$(node --version | tr -d '[:space:]' | sed 's/^v//')
+            if [ "$EXPECTED" != "$ACTUAL" ]; then
+              echo "ERROR: Expected Node $EXPECTED but got $ACTUAL"
+              exit 1
+            fi
+            echo "Node.js v${ACTUAL} matches .nvmrc"
+      - save_cache:
+          name: Save nvm cache
+          paths:
+            - ~/.nvm/.cache
+          key: nvm-{{ checksum ".nvmrc" }}
+
+  setup-playwright:
+    description: "Install Playwright browsers and system dependencies (cached)"
+    steps:
+      - restore_cache:
+          keys:
+            - playwright-v1-{{ checksum "package-lock.json" }}
+      - run:
+          name: Install Playwright browsers
+          command: |
+            set -euo pipefail
+            if [ -d /etc/needrestart ]; then
+              sudo mkdir -p /etc/needrestart/conf.d
+              echo '$nrconf{restart} = "a";' | sudo tee /etc/needrestart/conf.d/no-prompt.conf > /dev/null
+            fi
+            export DEBIAN_FRONTEND=noninteractive
+            npx playwright install --with-deps
+      - save_cache:
+          name: Save Playwright browser cache
+          paths:
+            - ~/.cache/ms-playwright
+          key: playwright-v1-{{ checksum "package-lock.json" }}
+
+  npm-ci-with-cache:
+    description: "Restore cache, install strictly, then save cache"
+    steps:
+      - npm-restore-cache
+      - run:
+          name: Install dependencies
+          command: npm ci --prefer-offline --no-audit
+      - npm-save-cache
+
+# -------------------------
+# Jobs
+# -------------------------
+jobs:
+  tests:
+    executor: ui-testing
+    steps:
+      - checkout
+      - setup-node
+      - npm-ci-with-cache
+      - setup-playwright
+      - run:
+          name: Run tests with coverage
+          command: npm run test:coverage
+          max_auto_reruns: 3
+          environment:
+            NODE_OPTIONS: "--max-old-space-size=8192"
+      - slack/notify:
+          branch_pattern: main
+          event: fail
+          template: basic_fail_1
+          channel: __SLACK_CHANNEL__
+
+  lint:
+    executor: node
+    steps:
+      - checkout
+      - npm-ci-with-cache
+      - run:
+          name: Run lint
+          command: npm run lint
+      - npm-save-cache
+      - slack/notify:
+          branch_pattern: main
+          event: fail
+          template: basic_fail_1
+          channel: __SLACK_CHANNEL__
+
+  build_npm:
+    parameters:
+      env:
+        type: string
+      channel:
+        type: string
+    executor: node
+    steps:
+      - checkout
+      - npm-ci-with-cache
+      - run:
+          name: Build << parameters.env >>
+          command: npm run build:<< parameters.env >>
+      - npm-save-cache
+      - persist_to_workspace:
+          root: ~/
+          paths:
+            - project/dist
+      - slack/notify:
+          event: fail
+          template: basic_fail_1
+          branch_pattern: main
+          channel: << parameters.channel >>
+
+  build_storybook:
+    executor: node
+    steps:
+      - checkout
+      - npm-ci-with-cache
+      - run:
+          name: Build Storybook
+          command: npm run build:storybook
+          environment:
+            NODE_OPTIONS: "--max-old-space-size=8192"
+      - npm-save-cache
+      - persist_to_workspace:
+          root: ~/
+          paths:
+            - project/storybook-static
+      - slack/notify:
+          event: fail
+          template: basic_fail_1
+          channel: __SLACK_CHANNEL__
+
+  smoketest_dev:
+    executor: ui-testing
+    environment:
+      - SMOKETEST_URL: __DEV_APP_URL__
+    steps:
+      - checkout
+      - setup-node
+      - npm-ci-with-cache
+      - setup-playwright
+      - run:
+          name: Run smoketests (Dev)
+          command: npx playwright test e2e/smoketest.spec.ts
+          max_auto_reruns: 3
+      - store_artifacts:
+          path: ./playwright-report
+          destination: playwright-report
+      - store_artifacts:
+          path: ./test-results
+          destination: test-results
+      - slack/notify:
+          event: fail
+          template: basic_fail_1
+          channel: __SLACK_CHANNEL__
+
+  push_to_s3:
+    parameters:
+      env:
+        type: string
+      distribution_id:
+        type: string
+      channel:
+        type: string
+    executor: aws-cli/default
+    steps:
+      - attach_workspace:
+          at: ~/
+      - aws-cli/setup:
+          profile_name: OIDC_CIRCLECI_WEB
+          region: us-east-1
+          role_arn: __AWS_ROLE_ARN__
+      - run:
+          name: Push to S3://<< parameters.env >>
+          command: |
+            export AWS_PROFILE=OIDC_CIRCLECI_WEB
+            unset AWS_ACCESS_KEY_ID
+            unset AWS_SECRET_ACCESS_KEY
+            aws s3 sync dist/ s3://<< parameters.env >> --cache-control max-age=0
+      - run:
+          name: Invalidate CloudFront << parameters.env >>
+          command: |
+            export AWS_PROFILE=OIDC_CIRCLECI_WEB
+            unset AWS_ACCESS_KEY_ID
+            unset AWS_SECRET_ACCESS_KEY
+            aws cloudfront create-invalidation --distribution-id << parameters.distribution_id >> --paths "/*"
+      - slack/notify:
+          event: fail
+          template: basic_fail_1
+          channel: << parameters.channel >>
+      - slack/notify:
+          event: pass
+          template: basic_success_1
+          channel: << parameters.channel >>
+
+  push_to_s3_storybook:
+    executor: aws-cli/default
+    steps:
+      - attach_workspace:
+          at: ~/
+      - aws-cli/setup:
+          profile_name: OIDC_CIRCLECI_WEB
+          region: us-east-1
+          role_arn: __AWS_ROLE_ARN__
+      - run:
+          name: Push Storybook to S3
+          command: |
+            export AWS_PROFILE=OIDC_CIRCLECI_WEB
+            unset AWS_ACCESS_KEY_ID
+            unset AWS_SECRET_ACCESS_KEY
+            aws s3 sync storybook-static/ s3://__S3_BUCKET_STORYBOOK__ --delete --cache-control max-age=0
+      - run:
+          name: Invalidate Storybook CloudFront
+          command: |
+            export AWS_PROFILE=OIDC_CIRCLECI_WEB
+            unset AWS_ACCESS_KEY_ID
+            unset AWS_SECRET_ACCESS_KEY
+            aws cloudfront create-invalidation --distribution-id __CLOUDFRONT_STORYBOOK__ --paths "/*"
+      - slack/notify:
+          event: fail
+          template: basic_fail_1
+          channel: __SLACK_CHANNEL__
+
+  publish-github-release:
+    docker:
+      - image: cibuilds/github:0.10
+    steps:
+      - checkout
+      - run:
+          name: Publish Release on GitHub
+          command: |
+            CURRENT_DATE=$(date "+%F_%H%M%S")
+            ghr -t "${GITHUB_TOKEN}" -u "${CIRCLE_PROJECT_USERNAME}" -r "${CIRCLE_PROJECT_REPONAME}" -c "${CIRCLE_SHA1}" "rc_${CURRENT_DATE}" ./
+      - slack/notify:
+          event: fail
+          template: basic_fail_1
+          channel: __SLACK_CHANNEL__
+
+# -------------------------
+# Workflows
+# -------------------------
+workflows:
+  test_branch:
+    jobs:
+      - build_npm:
+          name: build_npm_test_branch
+          env: dev
+          channel: __SLACK_CHANNEL__
+          filters:
+            branches:
+              ignore:
+                - main
+      - tests:
+          filters:
+            branches:
+              ignore:
+                - main
+      - lint:
+          filters:
+            branches:
+              ignore:
+                - main
+
+  deploy:
+    jobs:
+      - build_npm:
+          name: build_npm_dev
+          env: dev
+          channel: __SLACK_CHANNEL__
+          filters:
+            branches:
+              only: main
+      - push_to_s3:
+          name: push_to_s3_dev
+          env: __S3_BUCKET_DEV__
+          channel: __SLACK_CHANNEL__
+          distribution_id: __CLOUDFRONT_DEV__
+          requires:
+            - build_npm_dev
+          filters:
+            branches:
+              only: main
+      - smoketest_dev:
+          requires:
+            - push_to_s3_dev
+          filters:
+            branches:
+              only: main
+      - build_npm:
+          name: build_npm_staging
+          env: staging
+          channel: __SLACK_CHANNEL__
+          requires:
+            - smoketest_dev
+          filters:
+            branches:
+              only: main
+      - push_to_s3:
+          name: push_to_s3_staging
+          env: __S3_BUCKET_STAGING__
+          distribution_id: __CLOUDFRONT_STAGING__
+          channel: __SLACK_CHANNEL__
+          serial-group: deploy-staging
+          requires:
+            - build_npm_staging
+          filters:
+            branches:
+              only: main
+      - build_npm:
+          name: build_npm_production
+          env: production
+          channel: __SLACK_CHANNEL__
+          requires:
+            - push_to_s3_staging
+          filters:
+            branches:
+              only: main
+      - push_to_s3:
+          name: push_to_s3_prod
+          env: __S3_BUCKET_PROD__
+          distribution_id: __CLOUDFRONT_PROD__
+          channel: __SLACK_CHANNEL__
+          serial-group: deploy-prod
+          requires:
+            - build_npm_production
+          filters:
+            branches:
+              only: main
+      - publish-github-release:
+          requires:
+            - push_to_s3_prod
+          filters:
+            branches:
+              only: main
+      - build_storybook:
+          requires:
+            - publish-github-release
+          filters:
+            branches:
+              only: main
+      - push_to_s3_storybook:
+          requires:
+            - build_storybook
+          filters:
+            branches:
+              only: main

@@ -1,0 +1,7 @@
+{
+  "extends": ["stylelint-config-standard-vue", "stylelint-config-tailwindcss"],
+  "rules": {
+    "number-max-precision": null,
+    "function-no-unknown": [true, { "ignoreFunctions": ["v-bind", "theme"] }]
+  }
+}
